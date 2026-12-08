@@ -283,7 +283,7 @@ def generate_synthesis_guide(row):
     if not api_key:
         raise ValueError("서버에 Gemini API 키가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
 
-  client = genai.Client(vertexai=False, api_key=api_key)
+    client = genai.Client(vertexai=False, api_key=api_key)
 
     prompt = build_synthesis_prompt(row)
     response = client.models.generate_content(
