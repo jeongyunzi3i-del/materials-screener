@@ -1,6 +1,7 @@
 import ast
 import math
 import os
+import time
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -234,42 +235,28 @@ def screen_structures(
     return res_df
 
 # ==========================================
-# 3. Gemini API 합성 가이드 생성 (서버 Secrets 전용)
+# 3. Gemini API 스트리밍 합성 가이드 (서버 Secrets 전용)
 # ==========================================
 def build_synthesis_prompt(row):
     return f"""
 너는 무기재료 합성 및 결정화학 전문 R&D 연구원이다.
-아래는 Python(pymatgen) 물리·화학 스크리닝과 산업·환경 제약 필터를 통과한 대체 신소재 후보 1건의 확정 수치다.
-반드시 제공된 계산 수치를 그대로 인용하여, 실험실에서 바로 검토할 수 있는 합성 가이드를 한국어로 작성하라.
+아래 확정 수치를 그대로 인용해 실험실용 합성 가이드를 한국어로 작성하라.
 
-[스크리닝 확정 데이터]
-- 후보 조성식: {row['Formula']}
-- 목표 결정 구조: {row['Structure']}
-- 확정 산화수 조합: {row['Oxidation']}
-- 기하학적 지표: {row['Metric_1']}, {row['Metric_2']} ({row['Radii_Info']})
-- 추정 원료 단가 지수: ${row['Est_Cost($/kg)']}/kg | 탄소발자국 등급: {row['Carbon_Grade']} / 5.0
+[확정 데이터]
+- 조성식: {row['Formula']} ({row['Structure']})
+- 산화수: {row['Oxidation']}
+- 기하 지표: {row['Metric_1']}, {row['Metric_2']} ({row['Radii_Info']})
+- 추정 원가: ${row['Est_Cost($/kg)']}/kg | 탄소 등급: {row['Carbon_Grade']}/5.0
 
-[작성 규칙]
-1. 임의로 산화수나 이온 반지름 수치를 변경하지 말 것.
-2. 문헌에 잘 보고되지 않은 미보고·준안정 조합으로 판단되면, 그 사실을 첫 줄에 명확히 밝히고 실험적 추정치임을 표기할 것(할루시네이션 금지).
-3. 아래 4개 섹션으로 구조화하여 간결하고 구체적으로 작성할 것.
+[규칙]
+- 산화수·반지름 수치를 임의로 바꾸지 말 것.
+- 미보고·준안정 조합이면 첫 줄에 명시할 것.
+- 각 섹션은 2~3줄 이내 불릿으로 핵심만 간결하게 작성할 것.
 
-[출력 형식]
-### 1. 문헌 보고 여부 및 구조 안정성 진단
-- 기존 보고 물질 여부(또는 미보고 신규 후보 여부) 판정
-- 제공된 기하학적 지표({row['Metric_1']}, {row['Metric_2']})를 근거로 구조 왜곡, 2차상 형성, 양이온 혼합(Cation mixing) 또는 정상/역스피넬 분포 가능성 진단
-
-### 2. 추천 전구체 및 합성 경로
-- 현실적으로 조달 가능한 전구체 조합 (탄산염, 산화물, 질산염 등)
-- 추천 합성법(고상법, 졸겔법, 공침법 중 택 1 및 선정 이유)
-- 제안 소성 온도 범위(°C), 유지 시간, 열처리 분위기(Air / O2 / Ar 등)
-
-### 3. 실험실 합성 리스크 및 제어 포인트
-- 원소 특성에 따른 리스크 (휘발성, 수분 민감도, 목표 산화수 유지 난이도, 불순물 상 생성)
-- 이를 억제하기 위한 구체적 실험 팁 (예: 과량 투입, 다단 열처리, 분위기 제어)
-
-### 4. 합성 성공 여부 검증 가이드 (XRD 분석 포인트)
-- 목표 구조({row['Structure']}) 형성을 확인하기 위해 XRD에서 확인해야 할 핵심 피크/특징 및 대표 불순물 상
+### 1. 문헌 보고 여부 및 구조 안정성
+### 2. 추천 전구체 및 합성 조건 (합성법·온도·분위기)
+### 3. 실험 리스크 및 제어 팁
+### 4. XRD 검증 포인트
 """
 
 def get_secret_api_key():
@@ -278,19 +265,33 @@ def get_secret_api_key():
     except Exception:
         return ""
 
-def generate_synthesis_guide(row):
+def stream_synthesis_guide(row):
     api_key = get_secret_api_key()
     if not api_key:
         raise ValueError("서버에 Gemini API 키가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
 
     client = genai.Client(vertexai=False, api_key=api_key)
-
     prompt = build_synthesis_prompt(row)
-    response = client.models.generate_content(
-        model="gemini-3.5-flash",
-        contents=prompt
-    )
-    return response.text
+
+    last_err = None
+    for attempt in range(2):
+        try:
+            response = client.models.generate_content_stream(
+                model="gemini-3.5-flash-lite",
+                contents=prompt
+            )
+            for chunk in response:
+                if chunk.text:
+                    yield chunk.text
+            return
+        except Exception as e:
+            last_err = e
+            if ("503" in str(e) or "UNAVAILABLE" in str(e)) and attempt == 0:
+                time.sleep(2)
+                continue
+            raise e
+    if last_err:
+        raise last_err
 
 # ==========================================
 # 4. 상태 초기화 & 원클릭 예시 프리셋
@@ -529,15 +530,20 @@ else:
             f"추정 원가 ${selected_row['Est_Cost($/kg)']}/kg"
         )
 
+        just_generated = False
         if st.button("✨ AI 합성 가이드 생성", type="primary"):
-            with st.spinner("합성 경로와 실험 주의사항을 정리하는 중입니다..."):
-                try:
-                    guide_text = generate_synthesis_guide(selected_row)
-                    st.session_state["last_guide"] = guide_text
-                    st.session_state["last_guide_title"] = selected_row["Formula"]
-                except Exception as e:
+            try:
+                st.caption(f"생성된 리포트: {selected_row['Formula']}")
+                guide_text = st.write_stream(stream_synthesis_guide(selected_row))
+                st.session_state["last_guide"] = guide_text
+                st.session_state["last_guide_title"] = selected_row["Formula"]
+                just_generated = True
+            except Exception as e:
+                if "503" in str(e) or "UNAVAILABLE" in str(e):
+                    st.warning("현재 Google AI 무료 서버에 접속자가 몰려 응답이 지연되고 있습니다. 10~20초 뒤 버튼을 한 번 더 눌러주세요.")
+                else:
                     st.error(f"AI 호출 중 오류가 발생했습니다: {e}")
 
-        if "last_guide" in st.session_state:
+        if not just_generated and "last_guide" in st.session_state:
             st.caption(f"생성된 리포트: {st.session_state.get('last_guide_title', '')}")
             st.markdown(st.session_state["last_guide"])
