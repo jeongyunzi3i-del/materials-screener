@@ -103,9 +103,113 @@ def get_radius(el, oxi, cn_roman):
         pass
     return None
 
+def carbon_badge(grade):
+    if grade <= 2.2:
+        return f"🟢 친환경 ({grade})"
+    elif grade <= 3.5:
+        return f"🟡 보통 ({grade})"
+    return f"🔴 높음 ({grade})"
+
+def supply_badge(risk_a, risk_b):
+    order = {"Low": 1, "Medium": 2, "High": 3}
+    worst = max(order.get(risk_a, 2), order.get(risk_b, 2))
+    if worst == 1:
+        return "🟢 구하기 쉬움"
+    elif worst == 2:
+        return "🟡 보통"
+    return "🔴 수급 불안"
+
 # ==========================================
-# 2. 구조별 전수 스크리닝 엔진
+# 2. 물리·화학 평가 엔진 (단일 조합 & 전수 탐색 공용)
 # ==========================================
+def evaluate_pair(row_a, row_b, structure_type):
+    r_O = 1.40
+    el_a, el_b = row_a["element"], row_b["element"]
+    matches = []
+
+    for ox_a in row_a["ox_states"]:
+        for ox_b in row_b["ox_states"]:
+            if structure_type == "Perovskite":
+                if ox_a + ox_b != 6:
+                    continue
+                r_a = get_radius(el_a, ox_a, "XII")
+                r_b = get_radius(el_b, ox_b, "VI")
+                if not r_a or not r_b:
+                    continue
+                t = (r_a + r_O) / (math.sqrt(2) * (r_b + r_O))
+                mu = r_b / r_O
+                if 0.80 <= t <= 1.05 and 0.41 <= mu <= 0.73:
+                    avg_cost = round((row_a["cost_usd_kg"] + row_b["cost_usd_kg"]) / 2, 2)
+                    avg_carbon = round((row_a["carbon_grade"] + row_b["carbon_grade"]) / 2, 2)
+                    matches.append({
+                        "Formula": f"{el_a}{el_b}O3",
+                        "Structure": "Perovskite (ABO3)",
+                        "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
+                        "Metric_1": f"t={t:.3f}",
+                        "Metric_2": f"μ={mu:.3f}",
+                        "Radii_Info": f"r_A(XII)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å, r_O={r_O:.2f}Å",
+                        "Stability_Score": round(1 - abs(1.0 - t), 3),
+                        "Est_Cost($/kg)": avg_cost,
+                        "Carbon_Grade": avg_carbon,
+                        "Carbon_Badge": carbon_badge(avg_carbon),
+                        "Supply_Badge": supply_badge(row_a["supply_risk"], row_b["supply_risk"]),
+                        "Is_Hazardous": bool(row_a["is_hazardous"] or row_b["is_hazardous"]),
+                    })
+
+            elif structure_type == "Layered_Oxide":
+                if ox_a + ox_b != 4:
+                    continue
+                r_a = get_radius(el_a, ox_a, "VI")
+                r_b = get_radius(el_b, ox_b, "VI")
+                if not r_a or not r_b:
+                    continue
+                ratio = r_a / r_b
+                if ratio >= 1.15:
+                    avg_cost = round((row_a["cost_usd_kg"] + row_b["cost_usd_kg"]) / 2, 2)
+                    avg_carbon = round((row_a["carbon_grade"] + row_b["carbon_grade"]) / 2, 2)
+                    matches.append({
+                        "Formula": f"{el_a}{el_b}O2",
+                        "Structure": "Layered Oxide (ABO2)",
+                        "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
+                        "Metric_1": f"rA/rB={ratio:.3f}",
+                        "Metric_2": f"rA={r_a:.2f}Å, rB={r_b:.2f}Å",
+                        "Radii_Info": f"r_A(VI)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å",
+                        "Stability_Score": round(min(ratio / 1.5, 1.0), 3),
+                        "Est_Cost($/kg)": avg_cost,
+                        "Carbon_Grade": avg_carbon,
+                        "Carbon_Badge": carbon_badge(avg_carbon),
+                        "Supply_Badge": supply_badge(row_a["supply_risk"], row_b["supply_risk"]),
+                        "Is_Hazardous": bool(row_a["is_hazardous"] or row_b["is_hazardous"]),
+                    })
+
+            elif structure_type == "Spinel":
+                if ox_a + 2 * ox_b != 8:
+                    continue
+                r_a = get_radius(el_a, ox_a, "IV")
+                r_b = get_radius(el_b, ox_b, "VI")
+                if not r_a or not r_b:
+                    continue
+                ra_o = r_a / r_O
+                rb_o = r_b / r_O
+                if 0.225 <= ra_o <= 0.732 and 0.38 <= rb_o <= 0.732:
+                    avg_cost = round((row_a["cost_usd_kg"] + 2 * row_b["cost_usd_kg"]) / 3, 2)
+                    avg_carbon = round((row_a["carbon_grade"] + 2 * row_b["carbon_grade"]) / 3, 2)
+                    matches.append({
+                        "Formula": f"{el_a}{el_b}2O4",
+                        "Structure": "Spinel (AB2O4)",
+                        "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
+                        "Metric_1": f"rA/rO={ra_o:.3f}",
+                        "Metric_2": f"rB/rO={rb_o:.3f}",
+                        "Radii_Info": f"r_A(IV)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å, r_O={r_O:.2f}Å",
+                        "Stability_Score": round(1 - abs(0.5 - rb_o), 3),
+                        "Est_Cost($/kg)": avg_cost,
+                        "Carbon_Grade": avg_carbon,
+                        "Carbon_Badge": carbon_badge(avg_carbon),
+                        "Supply_Badge": supply_badge(row_a["supply_risk"], row_b["supply_risk"]),
+                        "Is_Hazardous": bool(row_a["is_hazardous"] or row_b["is_hazardous"]),
+                    })
+    return matches
+
 @st.cache_data
 def screen_structures(
     df_meta,
@@ -119,8 +223,6 @@ def screen_structures(
     max_mass,
     require_redox_B
 ):
-    r_O = 1.40  # O^2- (CN=VI) Shannon 이온 반지름 (Å)
-
     pool = df_meta.copy()
     pool = pool[~pool["element"].isin(manual_exclude)]
     pool = pool[pool["cost_usd_kg"] <= max_cost]
@@ -131,100 +233,15 @@ def screen_structures(
     if exclude_high_supply_risk:
         pool = pool[pool["supply_risk"] != "High"]
 
-    if fixed_A and fixed_A != "지정 안 함":
-        pool_A = df_meta[df_meta["element"] == fixed_A]
-    else:
-        pool_A = pool
-
+    pool_A = df_meta[df_meta["element"] == fixed_A] if (fixed_A and fixed_A != "지정 안 함") else pool
     pool_B = pool[pool["is_redox"]] if require_redox_B else pool
+
     results = []
-
     for _, row_a in pool_A.iterrows():
-        el_a = row_a["element"]
-        for ox_a in row_a["ox_states"]:
-            for _, row_b in pool_B.iterrows():
-                el_b = row_b["element"]
-                if el_a == el_b:
-                    continue
-                for ox_b in row_b["ox_states"]:
-
-                    # A. 페로브스카이트 (ABO3)
-                    if structure_type == "Perovskite":
-                        if ox_a + ox_b != 6:
-                            continue
-                        r_a = get_radius(el_a, ox_a, "XII")
-                        r_b = get_radius(el_b, ox_b, "VI")
-                        if not r_a or not r_b:
-                            continue
-
-                        t = (r_a + r_O) / (math.sqrt(2) * (r_b + r_O))
-                        mu = r_b / r_O
-
-                        if 0.80 <= t <= 1.05 and 0.41 <= mu <= 0.73:
-                            avg_cost = round((row_a["cost_usd_kg"] + row_b["cost_usd_kg"]) / 2, 2)
-                            avg_carbon = round((row_a["carbon_grade"] + row_b["carbon_grade"]) / 2, 2)
-                            results.append({
-                                "Formula": f"{el_a}{el_b}O3",
-                                "Structure": "Perovskite (ABO3)",
-                                "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
-                                "Metric_1": f"t={t:.3f}",
-                                "Metric_2": f"μ={mu:.3f}",
-                                "Radii_Info": f"r_A(XII)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å, r_O={r_O:.2f}Å",
-                                "Stability_Score": round(1 - abs(1.0 - t), 3),
-                                "Est_Cost($/kg)": avg_cost,
-                                "Carbon_Grade": avg_carbon
-                            })
-
-                    # B. 층상 산화물 (ABO2)
-                    elif structure_type == "Layered_Oxide":
-                        if ox_a + ox_b != 4:
-                            continue
-                        r_a = get_radius(el_a, ox_a, "VI")
-                        r_b = get_radius(el_b, ox_b, "VI")
-                        if not r_a or not r_b:
-                            continue
-
-                        ratio = r_a / r_b
-                        if ratio >= 1.15:
-                            avg_cost = round((row_a["cost_usd_kg"] + row_b["cost_usd_kg"]) / 2, 2)
-                            avg_carbon = round((row_a["carbon_grade"] + row_b["carbon_grade"]) / 2, 2)
-                            results.append({
-                                "Formula": f"{el_a}{el_b}O2",
-                                "Structure": "Layered Oxide (ABO2)",
-                                "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
-                                "Metric_1": f"rA/rB={ratio:.3f}",
-                                "Metric_2": f"rA={r_a:.2f}Å, rB={r_b:.2f}Å",
-                                "Radii_Info": f"r_A(VI)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å",
-                                "Stability_Score": round(min(ratio / 1.5, 1.0), 3),
-                                "Est_Cost($/kg)": avg_cost,
-                                "Carbon_Grade": avg_carbon
-                            })
-
-                    # C. 스피넬 (AB2O4)
-                    elif structure_type == "Spinel":
-                        if ox_a + 2 * ox_b != 8:
-                            continue
-                        r_a = get_radius(el_a, ox_a, "IV")
-                        r_b = get_radius(el_b, ox_b, "VI")
-                        if not r_a or not r_b:
-                            continue
-
-                        ra_o = r_a / r_O
-                        rb_o = r_b / r_O
-                        if 0.225 <= ra_o <= 0.732 and 0.38 <= rb_o <= 0.732:
-                            avg_cost = round((row_a["cost_usd_kg"] + 2 * row_b["cost_usd_kg"]) / 3, 2)
-                            avg_carbon = round((row_a["carbon_grade"] + 2 * row_b["carbon_grade"]) / 3, 2)
-                            results.append({
-                                "Formula": f"{el_a}{el_b}2O4",
-                                "Structure": "Spinel (AB2O4)",
-                                "Oxidation": f"{el_a}({ox_a}+), {el_b}({ox_b}+)",
-                                "Metric_1": f"rA/rO={ra_o:.3f}",
-                                "Metric_2": f"rB/rO={rb_o:.3f}",
-                                "Radii_Info": f"r_A(IV)={r_a:.2f}Å, r_B(VI)={r_b:.2f}Å, r_O={r_O:.2f}Å",
-                                "Stability_Score": round(1 - abs(0.5 - rb_o), 3),
-                                "Est_Cost($/kg)": avg_cost,
-                                "Carbon_Grade": avg_carbon
-                            })
+        for _, row_b in pool_B.iterrows():
+            if row_a["element"] == row_b["element"]:
+                continue
+            results.extend(evaluate_pair(row_a, row_b, structure_type))
 
     res_df = pd.DataFrame(results)
     if not res_df.empty:
@@ -237,7 +254,7 @@ def screen_structures(
 # ==========================================
 # 3. Gemini API 스트리밍 합성 가이드 (서버 Secrets 전용)
 # ==========================================
-def build_synthesis_prompt(row):
+def build_synthesis_prompt_from_row(row):
     return f"""
 너는 무기재료 합성 및 결정화학 전문 R&D 연구원이다.
 아래 확정 수치를 그대로 인용해 실험실용 합성 가이드를 한국어로 작성하라.
@@ -259,19 +276,37 @@ def build_synthesis_prompt(row):
 ### 4. XRD 검증 포인트
 """
 
+def build_custom_synthesis_prompt(formula, goal_note):
+    return f"""
+너는 무기재료 합성 및 결정화학 전문 R&D 연구원이다.
+사용자가 직접 입력한 대체 신소재 후보의 실험실 합성 가이드를 한국어로 작성하라.
+
+[사용자 입력]
+- 목표 조성식: {formula}
+- 대체 목적/메모: {goal_note if goal_note.strip() else "없음"}
+
+[규칙]
+- 실제로 안정하게 합성 가능한 조성인지 먼저 판정하고, 미보고·불안정 조합이면 첫 줄에 명확히 밝힐 것.
+- 각 섹션은 2~3줄 이내 불릿으로 핵심만 간결하게 작성할 것.
+
+### 1. 결정 구조 및 합성 가능성 판정
+### 2. 추천 전구체 및 합성 조건 (합성법·온도·분위기)
+### 3. 실험 리스크 및 제어 팁
+### 4. XRD 검증 포인트
+"""
+
 def get_secret_api_key():
     try:
         return st.secrets.get("GEMINI_API_KEY", "").strip()
     except Exception:
         return ""
 
-def stream_synthesis_guide(row):
+def stream_gemini(prompt):
     api_key = get_secret_api_key()
     if not api_key:
         raise ValueError("서버에 Gemini API 키가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
 
     client = genai.Client(vertexai=False, api_key=api_key)
-    prompt = build_synthesis_prompt(row)
 
     last_err = None
     for attempt in range(2):
@@ -353,10 +388,10 @@ def apply_preset(preset_name):
         st.session_state.require_redox_B = False
 
 # ==========================================
-# 5. 사이드바 (쉬운 한글 라벨 + 도움말)
+# 5. 사이드바 (자동 탐색 필터)
 # ==========================================
 with st.sidebar:
-    st.subheader("탐색 조건")
+    st.subheader("자동 탐색 조건")
 
     st.selectbox(
         "찾을 재료 구조",
@@ -413,38 +448,21 @@ with st.sidebar:
         )
 
 # ==========================================
-# 6. 메인 화면 (제목 + 사용설명서 + 원클릭 예시 + 2개 탭)
+# 6. 메인 화면 (제목 + 사용설명서 + 3개 탭)
 # ==========================================
 st.markdown("## 🧪 SubMat AI")
 st.markdown(
-    "비싸거나 유해한 원료를 뺀 대체 신소재, 실제로 만들 수 있는 조합만 먼저 걸러내고 실험실 합성법까지 정리해 드립니다."
+    "기존 소재의 비싸거나 유해한 원소를 저렴하고 친환경적인 원소로 바꿀 수 있는지 계산하고, 실험실 합성법까지 정리해 드립니다."
 )
 
-with st.expander("📖 처음 오셨나요? 30초 사용설명서 & 용어 안내", expanded=False):
+with st.expander("📖 처음 오셨나요? 30초 사용설명서", expanded=False):
     st.markdown(
         """
-        **1단계. 예시 버튼 누르기 (또는 왼쪽 조건 조절)**  
-        아래 예시 버튼 3개 중 하나를 누르면 실무에서 자주 찾는 대체 소재 조건이 바로 적용됩니다. 왼쪽 메뉴에서 가격이나 뺄 원소를 직접 바꿀 수도 있습니다.
-
-        **2단계. 그래프에서 좋은 후보 고르기 (`후보 탐색` 탭)**  
-        실제 이온 크기와 전하 균형이 맞는 조합만 자동으로 걸러집니다. 그래프에서 **왼쪽 위에 있는 점일수록 원료가 저렴하면서도 구조가 안정적인 후보**입니다.
-
-        **3단계. AI 합성 가이드 보기 (`AI 합성 가이드` 탭)**  
-        마음에 드는 후보를 고르고 버튼을 누르면, 계산된 수치를 바탕으로 필요한 출발 원료·열처리 온도·실험 주의사항을 정리해 줍니다.
-
-        ---
-        **자주 나오는 용어**
-        * **안정성 점수 (0 ~ 1):** 원자들의 크기가 결정 구조 안에 얼마나 딱 맞게 조립되는지 나타내는 점수입니다. `1`에 가까울수록 안정적입니다.
-        * **추정 원가 / 탄소 등급:** 조합에 들어간 원료들의 평균 단가(`$/kg`)와 정련 시 탄소 배출 등급(`1`이 가장 친환경)입니다.
-        * **기하 지표 (`t`, `μ`, `rA/rB` 등):** 결정화학에서 쓰는 실제 이온 반지름 비율 계산값입니다.
+        * **탭 1 (대체 후보 자동 탐색):** 왼쪽 조건에 맞는 저렴하고 안정적인 대체 조합을 자동으로 쭉 뽑아줍니다. 그래프 **왼쪽 위**에 있을수록 싸고 안정적인 후보입니다.
+        * **탭 2 (직접 원소 조합 테스트):** 내가 직접 A·B 원소를 골라 끼워 넣고, 실제로 결정이 만들어지는지·가격과 친환경 등급은 어떤지 바로 확인합니다.
+        * **탭 3 (AI 합성 가이드):** 자동 탐색된 후보나 내가 직접 입력한 조성식(예: `LiFePO4`, `BaTiO3`)의 출발 원료·열처리 온도·주의사항을 정리해 줍니다.
         """
     )
-
-# 원클릭 예시 버튼
-p1, p2, p3 = st.columns(3)
-p1.button("☀️ 납 없는 페로브스카이트", use_container_width=True, on_click=apply_preset, args=("lead_free",))
-p2.button("🔋 코발트 프리 배터리 양극재", use_container_width=True, on_click=apply_preset, args=("co_free_cathode",))
-p3.button("💰 초저가 스피넬 산화물", use_container_width=True, on_click=apply_preset, args=("low_cost_spinel",))
 
 # 스크리닝 실행
 structure_type = structure_map[st.session_state.structure_label]
@@ -461,17 +479,28 @@ res_df = screen_structures(
     require_redox_B=st.session_state.require_redox_B
 )
 
-if res_df.empty:
-    st.warning("현재 조건을 모두 만족하는 조합이 없습니다. 왼쪽에서 단가 상한을 높이거나 제외 조건을 조금 풀어보세요.")
-else:
-    tab1, tab2 = st.tabs([f"📊 후보 탐색 ({len(res_df)}개)", "🤖 AI 합성 가이드"])
+tab1, tab2, tab3 = st.tabs([
+    f"📊 1. 대체 후보 자동 탐색 ({len(res_df)}개)",
+    "🔬 2. 직접 원소 조합 테스트",
+    "🤖 3. AI 합성 가이드"
+])
 
-    # --- 탭 1: 차트 & 후보 표 ---
-    with tab1:
+# ==========================================
+# 탭 1: 대체 후보 자동 탐색 (차트 + 읽기 쉬운 표)
+# ==========================================
+with tab1:
+    p1, p2, p3 = st.columns(3)
+    p1.button("☀️ 납 없는 페로브스카이트", use_container_width=True, on_click=apply_preset, args=("lead_free",))
+    p2.button("🔋 코발트 프리 배터리 양극재", use_container_width=True, on_click=apply_preset, args=("co_free_cathode",))
+    p3.button("💰 초저가 스피넬 산화물", use_container_width=True, on_click=apply_preset, args=("low_cost_spinel",))
+
+    if res_df.empty:
+        st.warning("현재 조건을 모두 만족하는 조합이 없습니다. 왼쪽에서 단가 상한을 높이거나 제외 조건을 조금 풀어보세요.")
+    else:
         c1, c2, c3 = st.columns(3)
         c1.metric("통과 후보", f"{len(res_df)} 개")
         c2.metric("최저 추정 원가", f"${res_df['Est_Cost($/kg)'].min():.2f} / kg")
-        c3.metric("최고 안정성 점수", f"{res_df['Stability_Score'].max():.3f}")
+        c3.metric("최고 안정성 점수", f"{res_df['Stability_Score'].max():.2f} / 1.00")
 
         x_choice = st.radio(
             "그래프 가로축 기준",
@@ -487,63 +516,155 @@ else:
             y="Stability_Score",
             color=c_col,
             hover_name="Formula",
-            hover_data={"Oxidation": True, "Metric_1": True, "Metric_2": True, "Est_Cost($/kg)": True, "Carbon_Grade": True},
+            hover_data={"Oxidation": True, "Metric_1": True, "Est_Cost($/kg)": True, "Carbon_Grade": True},
             text="Formula",
             labels={
                 "Est_Cost($/kg)": "추정 원가 ($/kg)",
                 "Carbon_Grade": "탄소 등급",
-                "Stability_Score": "구조 안정성 점수",
+                "Stability_Score": "구조 안정성 (1에 가까울수록 안정)",
                 "Oxidation": "산화수",
-                "Metric_1": "지표 1",
-                "Metric_2": "지표 2",
+                "Metric_1": "구조 지표",
             },
-            title=f"{st.session_state.structure_label} — 왼쪽 위일수록 저렴하고 안정적인 후보",
+            title=f"{st.session_state.structure_label} — 왼쪽 위일수록 싸고 안정적인 후보",
             color_continuous_scale="Viridis_r"
         )
         fig.update_traces(textposition="top center", marker=dict(size=12, line=dict(width=1, color="DarkSlateGrey")))
-        fig.update_layout(height=420, margin=dict(t=45, b=20, l=20, r=20))
+        fig.update_layout(height=400, margin=dict(t=45, b=20, l=20, r=20))
         st.plotly_chart(fig, use_container_width=True)
 
-        display_df = res_df[[
-            "Formula", "Oxidation", "Metric_1", "Metric_2",
-            "Stability_Score", "Est_Cost($/kg)", "Carbon_Grade"
-        ]].rename(columns={
-            "Formula": "조성식",
-            "Oxidation": "산화수",
-            "Metric_1": "기하 지표 1",
-            "Metric_2": "기하 지표 2",
-            "Stability_Score": "안정성 점수",
-            "Est_Cost($/kg)": "추정 원가($/kg)",
-            "Carbon_Grade": "탄소 등급"
+        # 가독성 개선된 표
+        st.markdown("#### 📋 추천 대체 후보 목록 (저렴한 순)")
+        clean_df = pd.DataFrame({
+            "조성식": res_df["Formula"],
+            "원소 상태": res_df["Oxidation"],
+            "구조 안정성": res_df["Stability_Score"],
+            "추정 원가": res_df["Est_Cost($/kg)"],
+            "친환경(탄소)": res_df["Carbon_Badge"],
+            "수급 난이도": res_df["Supply_Badge"],
+            "물리 계산 근거": res_df["Metric_1"] + ", " + res_df["Metric_2"],
         })
-        st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-    # --- 탭 2: AI 합성 가이드 ---
-    with tab2:
-        res_df["Label"] = res_df["Formula"] + "  |  " + res_df["Oxidation"] + " (" + res_df["Metric_1"] + ")"
-        selected_label = st.selectbox("합성법을 확인할 후보 선택", res_df["Label"].tolist())
-        selected_row = res_df[res_df["Label"] == selected_label].iloc[0]
-
-        st.info(
-            f"**{selected_row['Formula']}** ({selected_row['Oxidation']}) · "
-            f"{selected_row['Metric_1']}, {selected_row['Metric_2']} · "
-            f"추정 원가 ${selected_row['Est_Cost($/kg)']}/kg"
+        st.dataframe(
+            clean_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "조성식": st.column_config.TextColumn("조성식", width="small"),
+                "원소 상태": st.column_config.TextColumn("이온 산화수", help="전하 균형이 맞는 산화수 조합"),
+                "구조 안정성": st.column_config.ProgressColumn(
+                    "구조 안정성",
+                    help="1.00에 가까울수록 원자 크기가 구조에 딱 맞음",
+                    min_value=0.0,
+                    max_value=1.0,
+                    format="%.2f",
+                ),
+                "추정 원가": st.column_config.NumberColumn(
+                    "추정 원가",
+                    help="원료 평균 단가 (USD/kg)",
+                    format="$%.1f / kg",
+                ),
+                "친환경(탄소)": st.column_config.TextColumn("친환경(탄소)", help="1에 가까울수록 저탄소 원료"),
+                "수급 난이도": st.column_config.TextColumn("수급 난이도", help="특정 국가 편중 위험도"),
+                "물리 계산 근거": st.column_config.TextColumn("물리 계산 근거", help="Shannon 이온 반지름 기반 계산값"),
+            }
         )
 
-        just_generated = False
-        if st.button("✨ AI 합성 가이드 생성", type="primary"):
-            try:
-                st.caption(f"생성된 리포트: {selected_row['Formula']}")
-                guide_text = st.write_stream(stream_synthesis_guide(selected_row))
-                st.session_state["last_guide"] = guide_text
-                st.session_state["last_guide_title"] = selected_row["Formula"]
-                just_generated = True
-            except Exception as e:
-                if "503" in str(e) or "UNAVAILABLE" in str(e):
-                    st.warning("현재 Google AI 무료 서버에 접속자가 몰려 응답이 지연되고 있습니다. 10~20초 뒤 버튼을 한 번 더 눌러주세요.")
-                else:
-                    st.error(f"AI 호출 중 오류가 발생했습니다: {e}")
+# ==========================================
+# 탭 2: 직접 원소 조합 테스트 (원소 치환 시뮬레이터)
+# ==========================================
+with tab2:
+    st.markdown("원하는 결정 구조에 **A 자리·B 자리 원소를 직접 골라 끼워 넣고**, 실제로 만들 수 있는 조합인지 바로 테스트해 보세요.")
 
-        if not just_generated and "last_guide" in st.session_state:
-            st.caption(f"생성된 리포트: {st.session_state.get('last_guide_title', '')}")
-            st.markdown(st.session_state["last_guide"])
+    col_s, col_a, col_b = st.columns(3)
+    custom_struct_label = col_s.selectbox("목표 결정 구조", list(structure_map.keys()), key="custom_struct")
+    custom_a = col_a.selectbox("A 자리 원소", all_elements, index=all_elements.index("Ca"), key="custom_a")
+    custom_b = col_b.selectbox("B 자리 원소", all_elements, index=all_elements.index("Ti"), key="custom_b")
+
+    if custom_a == custom_b:
+        st.warning("A 자리와 B 자리에 서로 다른 원소를 선택해 주세요.")
+    else:
+        row_a = df_meta[df_meta["element"] == custom_a].iloc[0]
+        row_b = df_meta[df_meta["element"] == custom_b].iloc[0]
+        custom_matches = evaluate_pair(row_a, row_b, structure_map[custom_struct_label])
+
+        if not custom_matches:
+            st.error(
+                f"❌ **{custom_a} + {custom_b}** 조합은 **{custom_struct_label}** 구조의 "
+                "전하 균형 또는 이온 크기(Shannon 반지름) 기준을 통과하지 못했습니다. 다른 원소로 바꿔서 테스트해 보세요."
+            )
+        else:
+            best = custom_matches[0]
+            st.success(f"✅ **{best['Formula']}** — 구조 형성 가능! ({best['Oxidation']}, {best['Metric_1']}, {best['Metric_2']})")
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("구조 안정성", f"{best['Stability_Score']:.2f} / 1.00")
+            m2.metric("추정 원가", f"${best['Est_Cost($/kg)']:.1f} / kg")
+            m3.metric("친환경(탄소)", best["Carbon_Badge"])
+            m4.metric("수급 난이도", best["Supply_Badge"])
+
+            if best["Is_Hazardous"]:
+                st.warning("⚠️ 주의: 유해 규제 대상 원소(Pb, Cd, Cr, Sb 등)가 포함되어 있습니다.")
+
+            if st.button(f"✨ {best['Formula']} AI 합성 가이드 바로 생성", type="primary", key="btn_custom_pair"):
+                try:
+                    st.write_stream(stream_gemini(build_synthesis_prompt_from_row(best)))
+                except Exception as e:
+                    if "503" in str(e) or "UNAVAILABLE" in str(e):
+                        st.warning("현재 Google AI 무료 서버에 접속자가 몰려 있습니다. 10~20초 뒤 다시 눌러주세요.")
+                    else:
+                        st.error(f"AI 호출 오류: {e}")
+
+# ==========================================
+# 탭 3: AI 합성 가이드 (탐색 후보 선택 OR 자유 입력)
+# ==========================================
+with tab3:
+    mode = st.radio(
+        "후보 선택 방식",
+        ["자동 탐색된 후보에서 고르기", "원하는 조성식 직접 입력하기"],
+        horizontal=True
+    )
+
+    if mode == "자동 탐색된 후보에서 고르기":
+        if res_df.empty:
+            st.info("자동 탐색된 후보가 없습니다. 왼쪽 조건을 완화하거나 '원하는 조성식 직접 입력하기'를 사용해 보세요.")
+        else:
+            res_df["Label"] = res_df["Formula"] + "  |  " + res_df["Oxidation"] + "  ($" + res_df["Est_Cost($/kg)"].astype(str) + "/kg)"
+            selected_label = st.selectbox("합성법을 확인할 후보 선택", res_df["Label"].tolist())
+            selected_row = res_df[res_df["Label"] == selected_label].iloc[0]
+
+            st.info(
+                f"**{selected_row['Formula']}** ({selected_row['Oxidation']}) · "
+                f"안정성 {selected_row['Stability_Score']:.2f} · "
+                f"추정 원가 ${selected_row['Est_Cost($/kg)']}/kg · "
+                f"{selected_row['Carbon_Badge']} · {selected_row['Supply_Badge']}"
+            )
+
+            if st.button("✨ AI 합성 가이드 생성", type="primary", key="btn_screened"):
+                try:
+                    st.write_stream(stream_gemini(build_synthesis_prompt_from_row(selected_row)))
+                except Exception as e:
+                    if "503" in str(e) or "UNAVAILABLE" in str(e):
+                        st.warning("현재 Google AI 무료 서버에 접속자가 몰려 있습니다. 10~20초 뒤 다시 눌러주세요.")
+                    else:
+                        st.error(f"AI 호출 오류: {e}")
+    else:
+        custom_formula = st.text_input(
+            "합성할 조성식 직접 입력",
+            placeholder="예: BaTiO3, LiFePO4, NaMnO2, LiNi0.8Mn0.1Al0.1O2"
+        )
+        custom_note = st.text_input(
+            "대체 목적 또는 조건 (선택)",
+            placeholder="예: 코발트(Co) 없이 저가로 합성하고 싶음"
+        )
+
+        if st.button("✨ 입력한 조성식 합성 가이드 생성", type="primary", key="btn_free_text"):
+            if not custom_formula.strip():
+                st.warning("조성식을 입력해 주세요.")
+            else:
+                try:
+                    st.write_stream(stream_gemini(build_custom_synthesis_prompt(custom_formula.strip(), custom_note)))
+                except Exception as e:
+                    if "503" in str(e) or "UNAVAILABLE" in str(e):
+                        st.warning("현재 Google AI 무료 서버에 접속자가 몰려 있습니다. 10~20초 뒤 다시 눌러주세요.")
+                    else:
+                        st.error(f"AI 호출 오류: {e}")
