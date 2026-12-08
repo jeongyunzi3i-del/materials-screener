@@ -11,9 +11,18 @@ from google import genai
 # 페이지 기본 설정
 # ==========================================
 st.set_page_config(
-    page_title="SubMat AI | 신소재 스크리닝 & 합성 가이드",
+    page_title="SubMat AI | 대체 신소재 탐색",
     page_icon="🧪",
     layout="wide"
+)
+
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
 # ==========================================
@@ -77,16 +86,21 @@ def load_metadata():
 
 @st.cache_data
 def get_radius(el, oxi, cn_roman):
+    """요청한 배위수(CN)의 실제 Shannon 반지름만 엄격하게 조회"""
     sp = Species(el, oxi)
     try:
         r = sp.get_shannon_radius(cn=cn_roman)
-        return float(r) if r else None
+        if r:
+            return float(r)
     except Exception:
-        try:
-            r = sp.ionic_radius
-            return float(r) if r else None
-        except Exception:
-            return None
+        pass
+    try:
+        r = sp.get_shannon_radius(cn=cn_roman, spin="High Spin")
+        if r:
+            return float(r)
+    except Exception:
+        pass
+    return None
 
 # ==========================================
 # 2. 구조별 전수 스크리닝 엔진
@@ -145,7 +159,7 @@ def screen_structures(
                         t = (r_a + r_O) / (math.sqrt(2) * (r_b + r_O))
                         mu = r_b / r_O
 
-                        if 0.80 <= t <= 1.00 and 0.41 <= mu <= 0.73:
+                        if 0.80 <= t <= 1.05 and 0.41 <= mu <= 0.73:
                             avg_cost = round((row_a["cost_usd_kg"] + row_b["cost_usd_kg"]) / 2, 2)
                             avg_carbon = round((row_a["carbon_grade"] + row_b["carbon_grade"]) / 2, 2)
                             results.append({
@@ -196,7 +210,7 @@ def screen_structures(
 
                         ra_o = r_a / r_O
                         rb_o = r_b / r_O
-                        if 0.225 <= ra_o <= 0.732 and 0.414 <= rb_o <= 0.732:
+                        if 0.225 <= ra_o <= 0.732 and 0.38 <= rb_o <= 0.732:
                             avg_cost = round((row_a["cost_usd_kg"] + 2 * row_b["cost_usd_kg"]) / 3, 2)
                             avg_carbon = round((row_a["carbon_grade"] + 2 * row_b["carbon_grade"]) / 3, 2)
                             results.append({
@@ -220,14 +234,9 @@ def screen_structures(
     return res_df
 
 # ==========================================
-# 3. Gemini API 합성 가이드 프롬프트 (v3 최종 & v1 비교용)
+# 3. Gemini API 합성 가이드 생성 (서버 Secrets 전용)
 # ==========================================
-def build_synthesis_prompt(row, version="v3"):
-    if version == "v1":
-        # Process Book 전후 비교용 초기 단순 프롬프트
-        return f"후보 물질 {row['Formula']}의 합성법을 알려줘."
-
-    # v3 최종 시스템 프롬프트 (물리 지표 주입 + 구조 특이적 결함 진단 + 불확실성 명시)
+def build_synthesis_prompt(row):
     return f"""
 너는 무기재료 합성 및 결정화학 전문 R&D 연구원이다.
 아래는 Python(pymatgen) 물리·화학 스크리닝과 산업·환경 제약 필터를 통과한 대체 신소재 후보 1건의 확정 수치다.
@@ -263,9 +272,23 @@ def build_synthesis_prompt(row, version="v3"):
 - 목표 구조({row['Structure']}) 형성을 확인하기 위해 XRD에서 확인해야 할 핵심 피크/특징 및 대표 불순물 상
 """
 
-def generate_synthesis_guide(api_key, row, prompt_version="v3"):
-    client = genai.Client(api_key=api_key)
-    prompt = build_synthesis_prompt(row, version=prompt_version)
+def get_secret_api_key():
+    try:
+        return st.secrets.get("GEMINI_API_KEY", "").strip()
+    except Exception:
+        return ""
+
+def generate_synthesis_guide(row):
+    api_key = get_secret_api_key()
+    if not api_key:
+        raise ValueError("서버에 Gemini API 키가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
+
+    if api_key.startswith("AQ."):
+        client = genai.Client(vertexai=True, api_key=api_key)
+    else:
+        client = genai.Client(api_key=api_key)
+
+    prompt = build_synthesis_prompt(row)
     response = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=prompt
@@ -273,145 +296,251 @@ def generate_synthesis_guide(api_key, row, prompt_version="v3"):
     return response.text
 
 # ==========================================
-# 4. Streamlit UI 구성
+# 4. 상태 초기화 & 원클릭 예시 프리셋
 # ==========================================
 df_meta = load_metadata()
+all_elements = df_meta["element"].tolist()
 
-st.title("🧪 SubMat AI: 산업·환경 제약 기반 신소재 스크리닝 & 합성 가이드")
+structure_map = {
+    "페로브스카이트 (ABO₃)": "Perovskite",
+    "층상 산화물 (ABO₂)": "Layered_Oxide",
+    "스피넬 (AB₂O₄)": "Spinel",
+}
+
+DEFAULTS = {
+    "structure_label": "페로브스카이트 (ABO₃)",
+    "fixed_A": "지정 안 함",
+    "manual_exclude": ["Pb", "Co"],
+    "max_cost": 35.0,
+    "max_carbon": 4,
+    "max_mass": 150.0,
+    "exclude_hazardous": True,
+    "exclude_high_supply_risk": True,
+    "require_redox_B": False,
+}
+for k, v in DEFAULTS.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+def apply_preset(preset_name):
+    if preset_name == "lead_free":
+        st.session_state.structure_label = "페로브스카이트 (ABO₃)"
+        st.session_state.fixed_A = "지정 안 함"
+        st.session_state.manual_exclude = ["Pb", "Co"]
+        st.session_state.max_cost = 35.0
+        st.session_state.max_carbon = 4
+        st.session_state.max_mass = 150.0
+        st.session_state.exclude_hazardous = True
+        st.session_state.exclude_high_supply_risk = True
+        st.session_state.require_redox_B = False
+    elif preset_name == "co_free_cathode":
+        st.session_state.structure_label = "층상 산화물 (ABO₂)"
+        st.session_state.fixed_A = "Li"
+        st.session_state.manual_exclude = ["Co", "Pb"]
+        st.session_state.max_cost = 35.0
+        st.session_state.max_carbon = 4
+        st.session_state.max_mass = 150.0
+        st.session_state.exclude_hazardous = True
+        st.session_state.exclude_high_supply_risk = True
+        st.session_state.require_redox_B = True
+    elif preset_name == "low_cost_spinel":
+        st.session_state.structure_label = "스피넬 (AB₂O₄)"
+        st.session_state.fixed_A = "지정 안 함"
+        st.session_state.manual_exclude = ["Co", "Pb"]
+        st.session_state.max_cost = 15.0
+        st.session_state.max_carbon = 3
+        st.session_state.max_mass = 100.0
+        st.session_state.exclude_hazardous = True
+        st.session_state.exclude_high_supply_risk = True
+        st.session_state.require_redox_B = False
+
+# ==========================================
+# 5. 사이드바 (쉬운 한글 라벨 + 도움말)
+# ==========================================
+with st.sidebar:
+    st.subheader("탐색 조건")
+
+    st.selectbox(
+        "찾을 재료 구조",
+        list(structure_map.keys()),
+        key="structure_label",
+        help="태양전지·센서(페로브스카이트), 배터리 양극재(층상 산화물), 촉매·자성체(스피넬) 중 원하는 결정 구조를 고릅니다."
+    )
+    st.slider(
+        "원료 단가 상한 ($/kg)",
+        5.0, 300.0, step=5.0,
+        key="max_cost",
+        help="이 가격보다 비싼 원소는 후보에서 자동으로 제외합니다."
+    )
+    st.multiselect(
+        "직접 뺄 원소",
+        all_elements,
+        key="manual_exclude",
+        help="예: 코발트(Co)나 납(Pb)처럼 쓰기 싫은 원소를 직접 지정해 제외합니다."
+    )
+    st.checkbox(
+        "독성·환경 규제 원소 빼기",
+        key="exclude_hazardous",
+        help="납(Pb), 카드뮴(Cd), 크롬(Cr), 안티모니(Sb) 등 유해 물질 규제(EU RoHS) 대상 원소를 자동으로 제외합니다."
+    )
+    st.checkbox(
+        "특정 국가 편중·수급 불안 원소 빼기",
+        key="exclude_high_supply_risk",
+        help="코발트(Co), 희토류 등 생산국이 편중되어 수급 위험이 큰 원소를 제외합니다."
+    )
+
+    with st.expander("⚙️ 세부 조건 더 보기"):
+        st.selectbox(
+            "필수로 넣을 원소 (A 자리 고정)",
+            ["지정 안 함"] + all_elements,
+            key="fixed_A",
+            help="리튬 배터리처럼 특정 원소(예: Li)를 반드시 포함해야 할 때 선택합니다."
+        )
+        st.slider(
+            "탄소 배출 등급 상한 (1:친환경 ~ 5:높음)",
+            1, 5,
+            key="max_carbon",
+            help="원료를 채굴·정련할 때 탄소 배출이 적은 원소만 남깁니다."
+        )
+        st.slider(
+            "무거운 원소 제외 (원자량 상한)",
+            50.0, 210.0, step=10.0,
+            key="max_mass",
+            help="가벼운 소재가 필요할 때 원자량이 큰 원소를 걸러냅니다."
+        )
+        st.checkbox(
+            "배터리 충·방전 가능 원소만 쓰기",
+            key="require_redox_B",
+            help="산화수가 여러 개로 바뀔 수 있어(Redox 활성) 배터리 양극재나 촉매로 작동하는 원소만 B 자리에 넣습니다."
+        )
+
+# ==========================================
+# 6. 메인 화면 (제목 + 사용설명서 + 원클릭 예시 + 2개 탭)
+# ==========================================
+st.markdown("## 🧪 SubMat AI")
 st.markdown(
-    "결정 구조의 물리·화학적 규칙(`pymatgen` Shannon 이온 반지름·전하 중성)과 "
-    "산업 제약(원가·규제·탄소·공급망)을 먼저 전수 계산한 뒤, 통과한 후보에 대해서만 AI 합성 가이드를 생성합니다."
+    "비싸거나 유해한 원료를 뺀 대체 신소재, 실제로 만들 수 있는 조합만 먼저 걸러내고 실험실 합성법까지 정리해 드립니다."
 )
 
-# API 키 자동 로드 (Streamlit Cloud Secrets 우선)
-try:
-    default_api_key = st.secrets["GEMINI_API_KEY"]
-except Exception:
-    default_api_key = ""
+with st.expander("📖 처음 오셨나요? 30초 사용설명서 & 용어 안내", expanded=False):
+    st.markdown(
+        """
+        **1단계. 예시 버튼 누르기 (또는 왼쪽 조건 조절)**  
+        아래 예시 버튼 3개 중 하나를 누르면 실무에서 자주 찾는 대체 소재 조건이 바로 적용됩니다. 왼쪽 메뉴에서 가격이나 뺄 원소를 직접 바꿀 수도 있습니다.
 
-# --- 사이드바: 필터 설정 ---
-with st.sidebar:
-    st.header("1. 결정 구조 및 산업 필터")
+        **2단계. 그래프에서 좋은 후보 고르기 (`후보 탐색` 탭)**  
+        실제 이온 크기와 전하 균형이 맞는 조합만 자동으로 걸러집니다. 그래프에서 **왼쪽 위에 있는 점일수록 원료가 저렴하면서도 구조가 안정적인 후보**입니다.
 
-    structure_map = {
-        "페로브스카이트 (ABO₃)": "Perovskite",
-        "층상 산화물 (ABO₂)": "Layered_Oxide",
-        "스피넬 (AB₂O₄)": "Spinel",
-    }
-    structure_label = st.selectbox("목표 결정 구조", list(structure_map.keys()))
-    structure_type = structure_map[structure_label]
+        **3단계. AI 합성 가이드 보기 (`AI 합성 가이드` 탭)**  
+        마음에 드는 후보를 고르고 버튼을 누르면, 계산된 수치를 바탕으로 필요한 출발 원료·열처리 온도·실험 주의사항을 정리해 줍니다.
 
-    all_elements = df_meta["element"].tolist()
-    default_fixed_idx = all_elements.index("Li") + 1 if structure_type == "Layered_Oxide" else 0
-    fixed_A = st.selectbox(
-        "A-site 원소 고정 (선택)",
-        ["지정 안 함"] + all_elements,
-        index=default_fixed_idx
+        ---
+        **자주 나오는 용어**
+        * **안정성 점수 (0 ~ 1):** 원자들의 크기가 결정 구조 안에 얼마나 딱 맞게 조립되는지 나타내는 점수입니다. `1`에 가까울수록 안정적입니다.
+        * **추정 원가 / 탄소 등급:** 조합에 들어간 원료들의 평균 단가(`$/kg`)와 정련 시 탄소 배출 등급(`1`이 가장 친환경)입니다.
+        * **기하 지표 (`t`, `μ`, `rA/rB` 등):** 결정화학에서 쓰는 실제 이온 반지름 비율 계산값입니다.
+        """
     )
 
-    manual_exclude = st.multiselect(
-        "수동 제외 원소 (예: Co, Pb)",
-        all_elements,
-        default=["Co", "Pb"]
-    )
+# 원클릭 예시 버튼
+p1, p2, p3 = st.columns(3)
+p1.button("☀️ 납 없는 페로브스카이트", use_container_width=True, on_click=apply_preset, args=("lead_free",))
+p2.button("🔋 코발트 프리 배터리 양극재", use_container_width=True, on_click=apply_preset, args=("co_free_cathode",))
+p3.button("💰 초저가 스피넬 산화물", use_container_width=True, on_click=apply_preset, args=("low_cost_spinel",))
 
-    st.divider()
-    max_cost = st.slider("원자재 단가 상한 (USD/kg)", 5.0, 300.0, 35.0, step=5.0)
-    max_carbon = st.slider("탄소발자국 등급 상한 (1:저 ~ 5:고)", 1, 5, 3)
-    max_mass = st.slider("원자량 상한 (경량화 필터)", 50.0, 210.0, 150.0, step=10.0)
-
-    exclude_hazardous = st.checkbox("EU RoHS·유해 규제 원소 제외", value=True)
-    exclude_high_supply_risk = st.checkbox("공급망 편중 고위험 원소 제외", value=True)
-    require_redox_B = st.checkbox("B-site 다중 산화수(Redox 활성) 필수", value=(structure_type == "Layered_Oxide"))
-
-    st.divider()
-    st.header("2. AI 합성 가이드 설정")
-    api_key = st.text_input(
-        "Gemini API Key",
-        value=default_api_key,
-        type="password",
-        help="Streamlit Secrets에 등록되어 있으면 자동 입력됩니다."
-    )
-    prompt_ver_label = st.radio(
-        "프롬프트 버전 (Process Book 비교용)",
-        ["v3 최종 (물리 지표 주입)", "v1 초기 (단순 질의 비교용)"],
-        index=0
-    )
-    prompt_version = "v3" if prompt_ver_label.startswith("v3") else "v1"
-
-# --- 메인 화면: 1단계 스크리닝 실행 ---
+# 스크리닝 실행
+structure_type = structure_map[st.session_state.structure_label]
 res_df = screen_structures(
     df_meta=df_meta,
     structure_type=structure_type,
-    fixed_A=fixed_A,
-    manual_exclude=tuple(manual_exclude),
-    max_cost=max_cost,
-    exclude_hazardous=exclude_hazardous,
-    max_carbon=max_carbon,
-    exclude_high_supply_risk=exclude_high_supply_risk,
-    max_mass=max_mass,
-    require_redox_B=require_redox_B
+    fixed_A=st.session_state.fixed_A,
+    manual_exclude=tuple(st.session_state.manual_exclude),
+    max_cost=st.session_state.max_cost,
+    exclude_hazardous=st.session_state.exclude_hazardous,
+    max_carbon=st.session_state.max_carbon,
+    exclude_high_supply_risk=st.session_state.exclude_high_supply_risk,
+    max_mass=st.session_state.max_mass,
+    require_redox_B=st.session_state.require_redox_B
 )
 
-st.subheader(f"📊 1단계: 물리·산업 스크리닝 결과 — {structure_label}")
-
 if res_df.empty:
-    st.warning("현재 조건을 모두 만족하는 후보가 없습니다. 사이드바에서 단가·탄소 상한이나 제외 조건을 완화해 보세요.")
+    st.warning("현재 조건을 모두 만족하는 조합이 없습니다. 왼쪽에서 단가 상한을 높이거나 제외 조건을 조금 풀어보세요.")
 else:
-    col_m1, col_m2, col_m3 = st.columns(3)
-    col_m1.metric("통과 후보 수", f"{len(res_df)} 개")
-    col_m2.metric("최저 추정 원료 단가", f"${res_df['Est_Cost($/kg)'].min():.2f} / kg")
-    col_m3.metric("최고 구조 안정성 점수", f"{res_df['Stability_Score'].max():.3f}")
+    tab1, tab2 = st.tabs([f"📊 후보 탐색 ({len(res_df)}개)", "🤖 AI 합성 가이드"])
 
-    # Plotly 트레이드오프 차트
-    x_axis_option = st.radio(
-        "트레이드오프 차트 X축 기준 선택",
-        ["Est_Cost($/kg)", "Carbon_Grade"],
-        horizontal=True
-    )
+    # --- 탭 1: 차트 & 후보 표 ---
+    with tab1:
+        c1, c2, c3 = st.columns(3)
+        c1.metric("통과 후보", f"{len(res_df)} 개")
+        c2.metric("최저 추정 원가", f"${res_df['Est_Cost($/kg)'].min():.2f} / kg")
+        c3.metric("최고 안정성 점수", f"{res_df['Stability_Score'].max():.3f}")
 
-    fig = px.scatter(
-        res_df,
-        x=x_axis_option,
-        y="Stability_Score",
-        color="Carbon_Grade" if x_axis_option == "Est_Cost($/kg)" else "Est_Cost($/kg)",
-        hover_name="Formula",
-        hover_data=["Oxidation", "Metric_1", "Metric_2", "Est_Cost($/kg)", "Carbon_Grade"],
-        text="Formula",
-        title="원가·탄소 vs 기하학적 안정성 트레이드오프 (좌측 상단일수록 최적 후보)",
-        color_continuous_scale="Viridis_r"
-    )
-    fig.update_traces(textposition="top center", marker=dict(size=12, line=dict(width=1, color="DarkSlateGrey")))
-    fig.update_layout(height=450)
-    st.plotly_chart(fig, use_container_width=True)
+        x_choice = st.radio(
+            "그래프 가로축 기준",
+            ["추정 원가 ($/kg)", "탄소 등급 (낮을수록 친환경)"],
+            horizontal=True
+        )
+        x_col = "Est_Cost($/kg)" if x_choice.startswith("추정") else "Carbon_Grade"
+        c_col = "Carbon_Grade" if x_col == "Est_Cost($/kg)" else "Est_Cost($/kg)"
 
-    # 후보 테이블 표시
-    display_cols = [
-        "Formula", "Oxidation", "Metric_1", "Metric_2",
-        "Stability_Score", "Est_Cost($/kg)", "Carbon_Grade"
-    ]
-    st.dataframe(res_df[display_cols], use_container_width=True, hide_index=True)
+        fig = px.scatter(
+            res_df,
+            x=x_col,
+            y="Stability_Score",
+            color=c_col,
+            hover_name="Formula",
+            hover_data={"Oxidation": True, "Metric_1": True, "Metric_2": True, "Est_Cost($/kg)": True, "Carbon_Grade": True},
+            text="Formula",
+            labels={
+                "Est_Cost($/kg)": "추정 원가 ($/kg)",
+                "Carbon_Grade": "탄소 등급",
+                "Stability_Score": "구조 안정성 점수",
+                "Oxidation": "산화수",
+                "Metric_1": "지표 1",
+                "Metric_2": "지표 2",
+            },
+            title=f"{st.session_state.structure_label} — 왼쪽 위일수록 저렴하고 안정적인 후보",
+            color_continuous_scale="Viridis_r"
+        )
+        fig.update_traces(textposition="top center", marker=dict(size=12, line=dict(width=1, color="DarkSlateGrey")))
+        fig.update_layout(height=420, margin=dict(t=45, b=20, l=20, r=20))
+        st.plotly_chart(fig, use_container_width=True)
 
-    # --- 메인 화면: 2단계 AI 합성 가이드 ---
-    st.divider()
-    st.subheader("🤖 2단계: 선택 후보 AI 합성 가이드 & 실험 리스크 진단")
+        display_df = res_df[[
+            "Formula", "Oxidation", "Metric_1", "Metric_2",
+            "Stability_Score", "Est_Cost($/kg)", "Carbon_Grade"
+        ]].rename(columns={
+            "Formula": "조성식",
+            "Oxidation": "산화수",
+            "Metric_1": "기하 지표 1",
+            "Metric_2": "기하 지표 2",
+            "Stability_Score": "안정성 점수",
+            "Est_Cost($/kg)": "추정 원가($/kg)",
+            "Carbon_Grade": "탄소 등급"
+        })
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-    res_df["Label"] = res_df["Formula"] + " | " + res_df["Oxidation"] + " (" + res_df["Metric_1"] + ")"
-    selected_label = st.selectbox("합성 가이드를 생성할 후보를 선택하세요", res_df["Label"].tolist())
-    selected_row = res_df[res_df["Label"] == selected_label].iloc[0]
+    # --- 탭 2: AI 합성 가이드 ---
+    with tab2:
+        res_df["Label"] = res_df["Formula"] + "  |  " + res_df["Oxidation"] + " (" + res_df["Metric_1"] + ")"
+        selected_label = st.selectbox("합성법을 확인할 후보 선택", res_df["Label"].tolist())
+        selected_row = res_df[res_df["Label"] == selected_label].iloc[0]
 
-    with st.expander("선택 후보의 물리·산업 검증 요약 보기"):
-        st.write(f"- **조성 / 산화수:** `{selected_row['Formula']}` ({selected_row['Oxidation']})")
-        st.write(f"- **기하학 지표:** {selected_row['Metric_1']}, {selected_row['Metric_2']} ({selected_row['Radii_Info']})")
-        st.write(f"- **추정 원료 단가 / 탄소 등급:** ${selected_row['Est_Cost($/kg)']}/kg | {selected_row['Carbon_Grade']} / 5.0")
+        st.info(
+            f"**{selected_row['Formula']}** ({selected_row['Oxidation']}) · "
+            f"{selected_row['Metric_1']}, {selected_row['Metric_2']} · "
+            f"추정 원가 ${selected_row['Est_Cost($/kg)']}/kg"
+        )
 
-    if st.button("✨ AI 합성 가이드 생성", type="primary"):
-        if not api_key:
-            st.error("사이드바에 Gemini API Key를 입력하거나 Streamlit Secrets에 등록해 주세요.")
-        else:
-            with st.spinner(f"Gemini ({prompt_version})가 합성 경로와 실험 리스크를 분석 중입니다..."):
+        if st.button("✨ AI 합성 가이드 생성", type="primary"):
+            with st.spinner("합성 경로와 실험 주의사항을 정리하는 중입니다..."):
                 try:
-                    guide_text = generate_synthesis_guide(api_key, selected_row, prompt_version)
-                    st.markdown(guide_text)
+                    guide_text = generate_synthesis_guide(selected_row)
+                    st.session_state["last_guide"] = guide_text
+                    st.session_state["last_guide_title"] = selected_row["Formula"]
                 except Exception as e:
-                    st.error(f"Gemini API 호출 중 오류가 발생했습니다: {e}")
+                    st.error(f"AI 호출 중 오류가 발생했습니다: {e}")
+
+        if "last_guide" in st.session_state:
+            st.caption(f"생성된 리포트: {st.session_state.get('last_guide_title', '')}")
+            st.markdown(st.session_state["last_guide"])
